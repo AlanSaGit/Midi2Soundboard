@@ -1,0 +1,59 @@
+name: Build Windows
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Compilar
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo build --release --color never 2>&1 | tee build.log
+
+      - name: Mostrar erros de compilação
+        if: failure()
+        shell: bash
+        run: |
+          python - <<'EOF'
+          import re
+          log = open("build.log", encoding="utf-8", errors="replace").read()
+          blocks = re.findall(r"(?ms)^error.*?(?=^\s*$)", log) or [log[-3000:]]
+          for b in blocks[:10]:
+              b = b[:3500].replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+              print("::error title=cargo::" + b)
+          EOF
+
+      - name: Empacotar
+        shell: bash
+        run: |
+          mkdir dist
+          cp target/release/midi2soundboard.exe dist/Midi2Soundboard.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Midi2Soundboard
+          path: dist/Midi2Soundboard.exe
+
+      - name: Publicar release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.1.${{ github.run_number }}
+          name: Midi2Soundboard v0.1.${{ github.run_number }}
+          files: dist/Midi2Soundboard.exe
+          make_latest: true
+          body: |
+            Baixe o **Midi2Soundboard.exe** abaixo e dê dois cliques. Não precisa instalar nada.
