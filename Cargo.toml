@@ -1,9 +1,11 @@
 [package]
 name = "midi2soundboard"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "Soundboard nativo para controladores MIDI (feito para o M-VAVE SMC-PAD Pocket)"
 license = "MIT"
+repository = "https://github.com/AlanSaGit/Midi2Soundboard"
+readme = "README.md"
 
 [dependencies]
 eframe = "0.31"

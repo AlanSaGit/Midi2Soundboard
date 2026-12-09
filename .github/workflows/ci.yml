@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    name: Build Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Checar formatação
+        run: cargo fmt --check
+
+      - name: Compilar
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo build --release --color never 2>&1 | tee build.log
+
+      - name: Avisos e erros do compilador
+        if: always()
+        shell: bash
+        run: python .github/scripts/annotate.py build.log
+
+      - name: Empacotar
+        shell: bash
+        run: |
+          mkdir dist
+          cp target/release/midi2soundboard.exe dist/Midi2Soundboard.exe
+          cd dist && 7z a -tzip Midi2Soundboard.zip Midi2Soundboard.exe > /dev/null
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Midi2Soundboard
+          path: dist/*
+
+      - name: Notas da versão
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: python .github/scripts/release_notes.py "${GITHUB_REF_NAME#v}" > notes.md
+
+      - name: Publicar release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Midi2Soundboard ${{ github.ref_name }}
+          body_path: notes.md
+          make_latest: true
+          files: |
+            dist/Midi2Soundboard.exe
+            dist/Midi2Soundboard.zip
