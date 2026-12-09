@@ -5,10 +5,11 @@
 use eframe::egui::{self, Align2, Color32, FontId, Key, Pos2, Rect, RichText, Sense, Vec2};
 use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write as _;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -109,7 +110,19 @@ impl Default for Pad {
 struct Config {
     pads: Vec<Pad>,
     master: f32,
+    /// Saída principal (para o Discord: o cabo virtual).
     output_device: Option<String>,
+    out_volume: f32,
+    /// Monitor: uma segunda saída para você ouvir os sons no fone.
+    monitor_enabled: bool,
+    monitor_device: Option<String>,
+    monitor_volume: f32,
+    /// Microfone misturado com os sons na saída principal.
+    mic_enabled: bool,
+    mic_device: Option<String>,
+    mic_volume: f32,
+    mic_muted: bool,
+    mic_mute_note: Option<u8>,
     stop_note: Option<u8>,
     autostart: bool,
     next_id: u64,
@@ -132,7 +145,23 @@ impl Default for Config {
                 }
             })
             .collect();
-        Config { pads, master: 0.9, output_device: None, stop_note: None, autostart: true, next_id: 17 }
+        Config {
+            pads,
+            master: 0.9,
+            output_device: None,
+            out_volume: 1.0,
+            monitor_enabled: false,
+            monitor_device: None,
+            monitor_volume: 0.8,
+            mic_enabled: false,
+            mic_device: None,
+            mic_volume: 1.0,
+            mic_muted: false,
+            mic_mute_note: None,
+            stop_note: None,
+            autostart: true,
+            next_id: 17,
+        }
     }
 }
 
@@ -264,18 +293,172 @@ fn output_devices() -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn open_output(name: Option<&str>) -> Option<(OutputStream, OutputStreamHandle)> {
+fn input_devices() -> Vec<String> {
+    use rodio::cpal::traits::{DeviceTrait, HostTrait};
+    rodio::cpal::default_host()
+        .input_devices()
+        .map(|ds| ds.filter_map(|d| d.name().ok()).collect())
+        .unwrap_or_default()
+}
+
+/// Abre uma saída de áudio. O `bool` indica que o dispositivo pedido não foi encontrado e a saída padrão foi usada.
+fn open_output(name: Option<&str>) -> Option<(OutputStream, OutputStreamHandle, bool)> {
     use rodio::cpal::traits::{DeviceTrait, HostTrait};
     if let Some(name) = name {
         if let Ok(mut devices) = rodio::cpal::default_host().output_devices() {
             if let Some(dev) = devices.find(|d| d.name().ok().as_deref() == Some(name)) {
-                if let Ok(s) = OutputStream::try_from_device(&dev) {
-                    return Some(s);
+                if let Ok((s, h)) = OutputStream::try_from_device(&dev) {
+                    return Some((s, h, false));
                 }
             }
         }
     }
-    OutputStream::try_default().ok()
+    OutputStream::try_default().ok().map(|(s, h)| (s, h, name.is_some()))
+}
+
+fn device_combo(ui: &mut egui::Ui, id: &str, current: &mut Option<String>, list: &[String], default_label: &str) -> bool {
+    let mut changed = false;
+    let text = current.clone().unwrap_or_else(|| default_label.to_string());
+    egui::ComboBox::from_id_salt(id).selected_text(text.chars().take(44).collect::<String>()).width(360.0).show_ui(ui, |ui| {
+        if ui.selectable_label(current.is_none(), default_label).clicked() && current.is_some() {
+            *current = None;
+            changed = true;
+        }
+        for d in list {
+            if ui.selectable_label(current.as_deref() == Some(d.as_str()), d).clicked() && current.as_deref() != Some(d.as_str()) {
+                *current = Some(d.clone());
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+fn open_url(url: &str) {
+    #[cfg(windows)]
+    let _ = std::process::Command::new("explorer").arg(url).spawn();
+    #[cfg(not(windows))]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+}
+
+fn is_virtual_cable(name: &str) -> bool {
+    name.to_lowercase().contains("cable input")
+}
+
+// ---- microfone: captura (cpal) -> buffer -> fonte tocada na saída principal (rodio faz a conversão de taxa)
+
+fn push_samples(buf: &Mutex<VecDeque<f32>>, level: &AtomicU32, max: usize, ch: usize, data: impl Iterator<Item = f32>) {
+    let mut peak = 0f32;
+    let mut b = lock(buf);
+    for s in data {
+        peak = peak.max(s.abs());
+        b.push_back(s);
+    }
+    if b.len() > max {
+        let mut extra = b.len() - max;
+        extra -= extra % ch;
+        b.drain(..extra);
+    }
+    level.store(peak.to_bits(), Ordering::Relaxed);
+}
+
+struct MicSource {
+    buf: Arc<Mutex<VecDeque<f32>>>,
+    local: Vec<f32>,
+    pos: usize,
+    channels: u16,
+    rate: u32,
+}
+
+impl Iterator for MicSource {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
+        if self.pos >= self.local.len() {
+            self.local.clear();
+            self.pos = 0;
+            {
+                let mut b = lock(&self.buf);
+                let ch = self.channels as usize;
+                let mut n = b.len().min(1024);
+                n -= n % ch;
+                self.local.extend(b.drain(..n));
+            }
+            if self.local.is_empty() {
+                // Sem dados ainda: um quadro de silêncio (a fonte nunca termina).
+                self.local.extend(std::iter::repeat(0.0).take(self.channels as usize));
+            }
+        }
+        let s = self.local[self.pos];
+        self.pos += 1;
+        Some(s)
+    }
+}
+
+impl Source for MicSource {
+    fn current_frame_len(&self) -> Option<usize> {
+        None
+    }
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+    fn sample_rate(&self) -> u32 {
+        self.rate
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+}
+
+fn open_mic(name: Option<&str>, handle: &OutputStreamHandle) -> Result<(rodio::cpal::Stream, Sink, Arc<AtomicU32>), String> {
+    use rodio::cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use rodio::cpal::SampleFormat;
+    let host = rodio::cpal::default_host();
+    let dev = name
+        .and_then(|n| host.input_devices().ok()?.find(|d| d.name().ok().as_deref() == Some(n)))
+        .or_else(|| host.default_input_device())
+        .ok_or_else(|| "Nenhum microfone encontrado".to_string())?;
+    let supported = dev.default_input_config().map_err(|e| format!("Microfone indisponível: {e}"))?;
+    let format = supported.sample_format();
+    let config: rodio::cpal::StreamConfig = supported.into();
+    let ch = config.channels;
+    let rate = config.sample_rate.0;
+    let max = (rate as usize * ch as usize) / 6; // no máximo ~160 ms de atraso
+
+    let buf = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(rate as usize)));
+    let level = Arc::new(AtomicU32::new(0));
+    let err = |e: rodio::cpal::StreamError| eprintln!("microfone: {e}");
+    let (b, l, c) = (buf.clone(), level.clone(), ch as usize);
+    let stream = match format {
+        SampleFormat::F32 => dev.build_input_stream(
+            &config,
+            move |d: &[f32], _: &rodio::cpal::InputCallbackInfo| push_samples(&b, &l, max, c, d.iter().copied()),
+            err,
+            None,
+        ),
+        SampleFormat::I16 => dev.build_input_stream(
+            &config,
+            move |d: &[i16], _: &rodio::cpal::InputCallbackInfo| {
+                push_samples(&b, &l, max, c, d.iter().map(|&x| x as f32 / 32768.0))
+            },
+            err,
+            None,
+        ),
+        SampleFormat::U16 => dev.build_input_stream(
+            &config,
+            move |d: &[u16], _: &rodio::cpal::InputCallbackInfo| {
+                push_samples(&b, &l, max, c, d.iter().map(|&x| (x as f32 - 32768.0) / 32768.0))
+            },
+            err,
+            None,
+        ),
+        other => return Err(format!("Formato de microfone não suportado: {other:?}")),
+    }
+    .map_err(|e| format!("Não consegui abrir o microfone: {e}"))?;
+    stream.play().map_err(|e| format!("Não consegui iniciar o microfone: {e}"))?;
+
+    let sink = Sink::try_new(handle).map_err(|e| format!("Não consegui tocar o microfone: {e}"))?;
+    sink.append(MicSource { buf, local: Vec::new(), pos: 0, channels: ch, rate });
+    Ok((stream, sink, level))
 }
 
 // ---------------------------------------------------------------- motor (compartilhado com a thread MIDI)
@@ -284,14 +467,27 @@ fn open_output(name: Option<&str>) -> Option<(OutputStream, OutputStreamHandle)>
 enum Learn {
     Note(u64),
     Stop,
+    MicMute,
 }
 
 struct Voice {
-    sink: Sink,
+    /// Um sink por saída; o `bool` marca o monitor.
+    sinks: Vec<(Sink, bool)>,
     base: f32,
     duration: f32,
     looped: bool,
     started: Instant,
+}
+
+impl Voice {
+    fn done(&self) -> bool {
+        self.sinks.iter().all(|(s, _)| s.empty())
+    }
+    fn stop(&self) {
+        for (s, _) in &self.sinks {
+            s.stop();
+        }
+    }
 }
 
 struct Engine {
@@ -299,6 +495,8 @@ struct Engine {
     sounds: HashMap<String, Arc<Decoded>>,
     voices: HashMap<u64, Vec<Voice>>,
     handle: Option<OutputStreamHandle>,
+    monitor: Option<OutputStreamHandle>,
+    mic_sink: Option<Sink>,
     learn: Option<Learn>,
     last_note: Option<(u8, u8, u8)>,
     hits: HashMap<u64, Instant>,
@@ -329,31 +527,43 @@ impl Engine {
         let pad = self.cfg.pads[idx].clone();
         self.hits.insert(pad.id, Instant::now());
         let Some(snd) = pad.sound.as_ref().and_then(|s| self.sounds.get(s)).cloned() else { return };
-        let Some(handle) = self.handle.as_ref() else { return };
+        let targets: Vec<(OutputStreamHandle, bool)> =
+            [self.handle.clone().map(|h| (h, false)), self.monitor.clone().map(|h| (h, true))].into_iter().flatten().collect();
+        if targets.is_empty() {
+            return;
+        }
+        let base = pad.volume * if pad.velocity { 0.25 + 0.75 * vel as f32 / 127.0 } else { 1.0 };
+        let (vol_main, vol_mon) = (base * self.cfg.master * self.cfg.out_volume, base * self.cfg.master * self.cfg.monitor_volume);
+
         let list = self.voices.entry(pad.id).or_default();
-        list.retain(|v| !v.sink.empty());
+        list.retain(|v| !v.done());
         if pad.mode == Mode::Toggle && !list.is_empty() {
             for v in list.drain(..) {
-                v.sink.stop();
+                v.stop();
             }
             return;
         }
         if pad.mode != Mode::Overlap {
             for v in list.drain(..) {
-                v.sink.stop();
+                v.stop();
             }
         }
-        let Ok(sink) = Sink::try_new(handle) else { return };
-        let base = pad.volume * if pad.velocity { 0.25 + 0.75 * vel as f32 / 127.0 } else { 1.0 };
-        sink.set_volume(base * self.cfg.master);
-        sink.append(PlaySource {
-            data: snd.samples.clone(),
-            pos: 0,
-            channels: snd.channels,
-            rate: snd.rate,
-            looped: pad.looped,
-        });
-        list.push(Voice { sink, base, duration: snd.duration, looped: pad.looped, started: Instant::now() });
+        let mut sinks = Vec::new();
+        for (h, is_monitor) in targets {
+            let Ok(sink) = Sink::try_new(&h) else { continue };
+            sink.set_volume(if is_monitor { vol_mon } else { vol_main });
+            sink.append(PlaySource {
+                data: snd.samples.clone(),
+                pos: 0,
+                channels: snd.channels,
+                rate: snd.rate,
+                looped: pad.looped,
+            });
+            sinks.push((sink, is_monitor));
+        }
+        if !sinks.is_empty() {
+            list.push(Voice { sinks, base, duration: snd.duration, looped: pad.looped, started: Instant::now() });
+        }
     }
 
     fn release(&mut self, idx: usize) {
@@ -366,7 +576,7 @@ impl Engine {
     fn stop_pad(&mut self, id: u64) {
         if let Some(list) = self.voices.remove(&id) {
             for v in list {
-                v.sink.stop();
+                v.stop();
             }
         }
     }
@@ -374,30 +584,57 @@ impl Engine {
     fn stop_all(&mut self) {
         for (_, list) in self.voices.drain() {
             for v in list {
-                v.sink.stop();
+                v.stop();
             }
         }
     }
 
-    fn set_master(&mut self, m: f32) {
-        self.cfg.master = m;
+    /// Reaplica volume geral, das saídas e do microfone aos sons que estão tocando.
+    fn apply_volumes(&self) {
+        let c = &self.cfg;
         for list in self.voices.values() {
             for v in list {
-                v.sink.set_volume(v.base * m);
+                for (s, is_monitor) in &v.sinks {
+                    s.set_volume(v.base * c.master * if *is_monitor { c.monitor_volume } else { c.out_volume });
+                }
             }
+        }
+        if let Some(s) = &self.mic_sink {
+            s.set_volume(if c.mic_muted { 0.0 } else { c.mic_volume });
+        }
+    }
+
+    fn toggle_mic_mute(&mut self) {
+        self.cfg.mic_muted = !self.cfg.mic_muted;
+        self.apply_volumes();
+        self.dirty = true;
+    }
+
+    /// Libera uma nota de qualquer outro uso antes de ligá-la a algo novo.
+    fn free_note(&mut self, note: u8) {
+        for p in &mut self.cfg.pads {
+            if p.note == Some(note) {
+                p.note = None;
+            }
+        }
+        if self.cfg.stop_note == Some(note) {
+            self.cfg.stop_note = None;
+        }
+        if self.cfg.mic_mute_note == Some(note) {
+            self.cfg.mic_mute_note = None;
         }
     }
 
     /// Progresso (0..1) do som mais recente do pad, se estiver tocando.
     fn progress(&self, id: u64) -> Option<f32> {
-        let v = self.voices.get(&id)?.iter().rev().find(|v| !v.sink.empty())?;
+        let v = self.voices.get(&id)?.iter().rev().find(|v| !v.done())?;
         let e = v.started.elapsed().as_secs_f32();
         Some(if v.looped { (e % v.duration) / v.duration } else { (e / v.duration).min(1.0) })
     }
 
     fn cleanup(&mut self) {
         for list in self.voices.values_mut() {
-            list.retain(|v| !v.sink.empty());
+            list.retain(|v| !v.done());
         }
         self.voices.retain(|_, l| !l.is_empty());
     }
@@ -412,14 +649,7 @@ impl Engine {
             self.last_note = Some((note, vel, (status & 0x0F) + 1));
             match self.learn.take() {
                 Some(Learn::Note(id)) => {
-                    for p in &mut self.cfg.pads {
-                        if p.note == Some(note) {
-                            p.note = None;
-                        }
-                    }
-                    if self.cfg.stop_note == Some(note) {
-                        self.cfg.stop_note = None;
-                    }
+                    self.free_note(note);
                     if let Some(i) = self.pad_idx(id) {
                         self.cfg.pads[i].note = Some(note);
                         self.hits.insert(id, Instant::now());
@@ -430,13 +660,16 @@ impl Engine {
                     return;
                 }
                 Some(Learn::Stop) => {
-                    for p in &mut self.cfg.pads {
-                        if p.note == Some(note) {
-                            p.note = None;
-                        }
-                    }
+                    self.free_note(note);
                     self.cfg.stop_note = Some(note);
                     self.toast("Nota de parar tudo definida");
+                    self.dirty = true;
+                    return;
+                }
+                Some(Learn::MicMute) => {
+                    self.free_note(note);
+                    self.cfg.mic_mute_note = Some(note);
+                    self.toast("Nota de mutar o microfone definida");
                     self.dirty = true;
                     return;
                 }
@@ -444,6 +677,12 @@ impl Engine {
             }
             if self.cfg.stop_note == Some(note) {
                 self.stop_all();
+                return;
+            }
+            if self.cfg.mic_mute_note == Some(note) {
+                self.toggle_mic_mute();
+                let msg = if self.cfg.mic_muted { "Microfone mutado" } else { "Microfone ligado" };
+                self.toast(msg);
                 return;
             }
             let idxs: Vec<usize> = (0..self.cfg.pads.len()).filter(|&i| self.cfg.pads[i].note == Some(note)).collect();
@@ -599,8 +838,14 @@ mod autostart {
 struct App {
     engine: Arc<Mutex<Engine>>,
     midi_status: Arc<Mutex<Vec<String>>>,
-    stream: Option<OutputStream>,
+    main_stream: Option<OutputStream>,
+    monitor_stream: Option<OutputStream>,
+    mic_stream: Option<rodio::cpal::Stream>,
+    mic_level: Arc<AtomicU32>,
+    mic_peak: f32,
     devices: Vec<String>,
+    inputs: Vec<String>,
+    show_audio: bool,
     edit: bool,
     selected: Option<u64>,
     learn_key: Option<u64>,
@@ -637,16 +882,14 @@ impl App {
         }
         let autostart_on = autostart::is_enabled();
 
-        let (stream, handle) = match open_output(cfg.output_device.as_deref()) {
-            Some((s, h)) => (Some(s), Some(h)),
-            None => (None, None),
-        };
         let files: HashSet<String> = cfg.pads.iter().filter_map(|p| p.sound.clone()).collect();
         let engine = Arc::new(Mutex::new(Engine {
             cfg,
             sounds: HashMap::new(),
             voices: HashMap::new(),
-            handle,
+            handle: None,
+            monitor: None,
+            mic_sink: None,
             learn: None,
             last_note: None,
             hits: HashMap::new(),
@@ -654,9 +897,6 @@ impl App {
             repaint: Some(ctx.clone()),
             toast: None,
         }));
-        if stream.is_none() {
-            lock(&engine).toast("Nenhuma saída de áudio encontrada");
-        }
 
         // Carrega os sons salvos em segundo plano.
         let eng = engine.clone();
@@ -693,11 +933,17 @@ impl App {
         let midi_status = Arc::new(Mutex::new(Vec::new()));
         spawn_midi(engine.clone(), midi_status.clone());
 
-        App {
+        let mut app = App {
             engine,
             midi_status,
-            stream,
+            main_stream: None,
+            monitor_stream: None,
+            mic_stream: None,
+            mic_level: Arc::new(AtomicU32::new(0)),
+            mic_peak: 0.0,
             devices: output_devices(),
+            inputs: input_devices(),
+            show_audio: false,
             edit: false,
             selected: None,
             learn_key: None,
@@ -707,7 +953,51 @@ impl App {
             first_frame: true,
             dirty_since: None,
             autostart_on,
+        };
+        let eng = app.engine.clone();
+        app.apply_audio(&mut lock(&eng));
+        app
+    }
+
+    /// (Re)abre saída principal, monitor e microfone conforme a configuração.
+    fn apply_audio(&mut self, e: &mut Engine) {
+        e.stop_all();
+        e.mic_sink = None;
+        self.mic_stream = None;
+        e.handle = None;
+        e.monitor = None;
+        self.main_stream = None;
+        self.monitor_stream = None;
+
+        match open_output(e.cfg.output_device.as_deref()) {
+            Some((s, h, fallback)) => {
+                self.main_stream = Some(s);
+                e.handle = Some(h);
+                if fallback {
+                    e.toast("A saída escolhida não foi encontrada; usando a padrão do Windows");
+                }
+            }
+            None => e.toast("Nenhuma saída de áudio encontrada"),
         }
+        if e.cfg.monitor_enabled && e.cfg.monitor_device != e.cfg.output_device {
+            if let Some((s, h, _)) = open_output(e.cfg.monitor_device.as_deref()) {
+                self.monitor_stream = Some(s);
+                e.monitor = Some(h);
+            }
+        }
+        if e.cfg.mic_enabled {
+            if let Some(h) = e.handle.clone() {
+                match open_mic(e.cfg.mic_device.as_deref(), &h) {
+                    Ok((stream, sink, level)) => {
+                        self.mic_stream = Some(stream);
+                        e.mic_sink = Some(sink);
+                        self.mic_level = level;
+                    }
+                    Err(err) => e.toast(err),
+                }
+            }
+        }
+        e.apply_volumes();
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context, e: &mut Engine) {
@@ -806,41 +1096,23 @@ impl App {
                         e.stop_all();
                     }
 
-                    let current = e.cfg.output_device.clone().unwrap_or_else(|| "Padrão do Windows".into());
-                    let mut chosen: Option<Option<String>> = None;
-                    let combo = egui::ComboBox::from_id_salt("saida")
-                        .selected_text(current.chars().take(30).collect::<String>())
-                        .width(210.0)
-                        .show_ui(ui, |ui| {
-                            if ui.selectable_label(e.cfg.output_device.is_none(), "Padrão do Windows").clicked() {
-                                chosen = Some(None);
-                            }
-                            for d in &self.devices {
-                                if ui.selectable_label(e.cfg.output_device.as_deref() == Some(d.as_str()), d).clicked() {
-                                    chosen = Some(Some(d.clone()));
-                                }
-                            }
-                        });
-                    if combo.response.clicked() {
-                        self.devices = output_devices();
-                    }
-                    if let Some(choice) = chosen {
-                        e.stop_all();
-                        match open_output(choice.as_deref()) {
-                            Some((s, h)) => {
-                                self.stream = Some(s);
-                                e.handle = Some(h);
-                                e.cfg.output_device = choice;
-                                e.dirty = true;
-                            }
-                            None => e.toast("Não consegui abrir essa saída de áudio"),
+                    if ui.add(egui::Button::new("Áudio / Discord").selected(self.show_audio)).clicked() {
+                        self.show_audio = !self.show_audio;
+                        if self.show_audio {
+                            self.devices = output_devices();
+                            self.inputs = input_devices();
                         }
                     }
-                    ui.label(RichText::new("Saída").color(MUTED));
-
+                    if e.cfg.mic_enabled && e.mic_sink.is_some() {
+                        let (txt, col) = if e.cfg.mic_muted { ("Mic: mudo", Color32::from_rgb(255, 110, 130)) } else { ("Mic: ligado", OK) };
+                        if ui.button(RichText::new(txt).color(col)).on_hover_text("Clique para mutar/desmutar o microfone").clicked() {
+                            e.toggle_mic_mute();
+                        }
+                    }
                     let mut m = e.cfg.master;
                     if ui.add(egui::Slider::new(&mut m, 0.0..=1.0).show_value(false)).changed() {
-                        e.set_master(m);
+                        e.cfg.master = m;
+                        e.apply_volumes();
                         e.dirty = true;
                     }
                     ui.label(RichText::new("Volume").color(MUTED));
@@ -899,6 +1171,142 @@ impl App {
                 });
             });
         });
+    }
+
+    /// Conteúdo da janela "Áudio / Discord". Devolve `true` se for preciso reabrir os dispositivos.
+    fn audio_settings(&mut self, ui: &mut egui::Ui, e: &mut Engine) -> bool {
+        let mut rebuild = false;
+        let section = |ui: &mut egui::Ui, t: &str| {
+            ui.add_space(10.0);
+            ui.label(RichText::new(t).strong().color(TEXT));
+        };
+
+        // --- assistente do Discord
+        let cable = self.devices.iter().find(|d| is_virtual_cable(d)).cloned();
+        egui::Frame::group(ui.style()).fill(PANEL2).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Usar no Discord").strong().color(TEXT));
+            match &cable {
+                Some(c) => {
+                    ui.label(RichText::new(format!("Cabo virtual encontrado: {c}")).color(OK));
+                    if ui.button("Configurar para o Discord").clicked() {
+                        e.cfg.output_device = Some(c.clone());
+                        e.cfg.monitor_enabled = true;
+                        e.cfg.monitor_device = None;
+                        e.cfg.mic_enabled = true;
+                        e.cfg.mic_muted = false;
+                        e.dirty = true;
+                        rebuild = true;
+                        e.toast("Pronto! Agora escolha CABLE Output como entrada no Discord");
+                    }
+                    ui.label(
+                        RichText::new(
+                            "No Discord: Configurações → Voz e vídeo → Dispositivo de entrada → CABLE Output. \
+                             Desligue também a supressão de ruído do Discord, senão ele pode cortar os sons.",
+                        )
+                        .small()
+                        .color(MUTED),
+                    );
+                }
+                None => {
+                    ui.label(
+                        RichText::new(
+                            "Para os sons chegarem no Discord é preciso um microfone virtual. \
+                             Instale o VB-Audio Virtual Cable (grátis), reinicie o PC e volte aqui.",
+                        )
+                        .color(MUTED),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Baixar VB-Cable").clicked() {
+                            open_url("https://vb-audio.com/Cable/");
+                        }
+                        if ui.button("Procurar de novo").clicked() {
+                            self.devices = output_devices();
+                            self.inputs = input_devices();
+                        }
+                    });
+                }
+            }
+        });
+
+        // --- saída principal
+        section(ui, "Saída principal");
+        ui.label(RichText::new("Para onde vão os sons e o microfone. Para o Discord: CABLE Input.").small().color(MUTED));
+        rebuild |= device_combo(ui, "out_dev", &mut e.cfg.output_device, &self.devices, "Padrão do Windows");
+        let mut v = e.cfg.out_volume;
+        if ui.add(egui::Slider::new(&mut v, 0.0..=1.5).text("volume").custom_formatter(|n, _| format!("{:.0}%", n * 100.0))).changed() {
+            e.cfg.out_volume = v;
+            e.apply_volumes();
+            e.dirty = true;
+        }
+
+        // --- monitor
+        section(ui, "Ouvir no meu fone (monitor)");
+        if ui.checkbox(&mut e.cfg.monitor_enabled, "Tocar os sons também em outra saída").changed() {
+            rebuild = true;
+            e.dirty = true;
+        }
+        if e.cfg.monitor_enabled {
+            rebuild |= device_combo(ui, "mon_dev", &mut e.cfg.monitor_device, &self.devices, "Padrão do Windows");
+            if e.cfg.monitor_device == e.cfg.output_device {
+                ui.label(RichText::new("O monitor está na mesma saída que a principal, então não toca duas vezes.").small().color(MUTED));
+            }
+            let mut v = e.cfg.monitor_volume;
+            if ui.add(egui::Slider::new(&mut v, 0.0..=1.5).text("volume").custom_formatter(|n, _| format!("{:.0}%", n * 100.0))).changed() {
+                e.cfg.monitor_volume = v;
+                e.apply_volumes();
+                e.dirty = true;
+            }
+        }
+
+        // --- microfone
+        section(ui, "Microfone junto com os sons");
+        if ui.checkbox(&mut e.cfg.mic_enabled, "Misturar meu microfone na saída principal").changed() {
+            rebuild = true;
+            e.dirty = true;
+        }
+        if e.cfg.mic_enabled {
+            rebuild |= device_combo(ui, "mic_dev", &mut e.cfg.mic_device, &self.inputs, "Microfone padrão do Windows");
+            let mut v = e.cfg.mic_volume;
+            if ui.add(egui::Slider::new(&mut v, 0.0..=2.0).text("volume").custom_formatter(|n, _| format!("{:.0}%", n * 100.0))).changed() {
+                e.cfg.mic_volume = v;
+                e.apply_volumes();
+                e.dirty = true;
+            }
+            ui.horizontal(|ui| {
+                let mut muted = e.cfg.mic_muted;
+                if ui.checkbox(&mut muted, "Mudo").changed() {
+                    e.toggle_mic_mute();
+                }
+                // medidor de nível
+                let level = f32::from_bits(self.mic_level.load(Ordering::Relaxed));
+                self.mic_peak = (self.mic_peak * 0.85).max(level);
+                let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().min(220.0), 8.0), Sense::hover());
+                ui.painter().rect_filled(r, 4.0, LINE);
+                let w = r.width() * self.mic_peak.sqrt().min(1.0);
+                let col = if e.cfg.mic_muted { MUTED } else { OK };
+                ui.painter().rect_filled(Rect::from_min_size(r.min, Vec2::new(w, r.height())), 4.0, col);
+            });
+            ui.horizontal(|ui| {
+                let n = e.cfg.mic_mute_note.map(note_label).unwrap_or_else(|| "—".into());
+                ui.label(RichText::new(format!("Mutar pelo MIDI: {n}")).color(MUTED));
+                let learning = e.learn == Some(Learn::MicMute);
+                if ui.add(egui::Button::new(if learning { "Bata no pad…" } else { "Aprender" }).selected(learning)).clicked() {
+                    e.learn = if learning { None } else { Some(Learn::MicMute) };
+                }
+                if ui.button("Limpar").clicked() {
+                    e.cfg.mic_mute_note = None;
+                    e.dirty = true;
+                }
+            });
+            ui.label(
+                RichText::new("Com isso ligado, não use o \"Escutar este dispositivo\" do Windows (sua voz sairia dobrada).")
+                    .small()
+                    .color(MUTED),
+            );
+        }
+        ui.add_space(6.0);
+        rebuild
     }
 
     fn editor(&mut self, ui: &mut egui::Ui, e: &mut Engine) {
@@ -1194,6 +1602,34 @@ impl eframe::App for App {
         self.handle_keys(ctx, &mut e);
         self.handle_drops(ctx, &mut e);
         self.top_bar(ctx, &mut e);
+
+        if self.show_audio {
+            let mut open = true;
+            let mut rebuild = false;
+            egui::Window::new("Áudio / Discord")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(420.0)
+                .anchor(Align2::RIGHT_TOP, Vec2::new(-16.0, 56.0))
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical().max_height(ctx.screen_rect().height() - 140.0).show(ui, |ui| {
+                        rebuild = self.audio_settings(ui, &mut e);
+                    });
+                });
+            if !open {
+                self.show_audio = false;
+                if e.learn == Some(Learn::MicMute) {
+                    e.learn = None;
+                }
+            }
+            if rebuild {
+                self.apply_audio(&mut e);
+            }
+            if e.cfg.mic_enabled {
+                ctx.request_repaint_after(Duration::from_millis(33));
+            }
+        }
 
         if self.edit {
             egui::SidePanel::right("editor")
